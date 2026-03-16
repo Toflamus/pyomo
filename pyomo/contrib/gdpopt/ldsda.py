@@ -144,9 +144,18 @@ class GDP_LDSDA_Solver(_GDPoptDiscreteAlgorithm):
             _, self.current_obj = self._solve_discrete_point(
                 self.current_point, SearchPhase.PREPROCESS_I1, config
             )
-            self._run_search_loop(config)
 
             best_i1 = self.current_obj
+            if best_i1 is not None and best_i1 <= tol:
+                logger.info(
+                    "Initial point is already I1-feasible (I1 = %.6g). "
+                    "Skipping Phase 1 search loop.",
+                    best_i1,
+                )
+            else:
+                self._run_search_loop(config)
+                best_i1 = self.current_obj
+
             if best_i1 > tol:
                 logger.warning(
                     "LD-SDA Preprocessing Phase 1 could not find a logically "
@@ -174,9 +183,18 @@ class GDP_LDSDA_Solver(_GDPoptDiscreteAlgorithm):
             _, self.current_obj = self._solve_discrete_point(
                 self.current_point, SearchPhase.PREPROCESS_I2, config
             )
-            self._run_search_loop(config)
 
             best_i2 = self.current_obj
+            if best_i2 is not None and best_i2 <= tol:
+                logger.info(
+                    "Initial point is already I2-feasible (I2 = %.6g). "
+                    "Skipping Phase 2 search loop.",
+                    best_i2,
+                )
+            else:
+                self._run_search_loop(config)
+                best_i2 = self.current_obj
+
             if best_i2 > tol:
                 logger.warning(
                     "LD-SDA Preprocessing Phase 2 could not find a constraint-"
