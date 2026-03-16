@@ -203,12 +203,12 @@ class GDP_LDBD_Solver(_GDPoptDiscreteAlgorithm):
             self._evaluation_mode = "I1"
             self._preprocess_best = float("inf")
             self._reset_for_new_phase(config)
-            _ = self._solve_discrete_point(
+            _, init_i1 = self._solve_discrete_point(
                 self.current_point, SearchPhase.PREPROCESS_I1, config
             )
 
-            best_i1 = self.current_obj
-            if best_i1 is not None and best_i1 <= tol:
+            best_i1 = init_i1 if init_i1 is not None else float("inf")
+            if best_i1 <= tol:
                 logger.info(
                     "Initial point is already I1-feasible (I1 = %.6g). "
                     "Skipping Phase 1 BD loop.",
@@ -242,12 +242,12 @@ class GDP_LDBD_Solver(_GDPoptDiscreteAlgorithm):
             self._evaluation_mode = "I2"
             self._preprocess_best = float("inf")
             self._reset_for_new_phase(config)
-            _ = self._solve_discrete_point(
+            _, init_i2 = self._solve_discrete_point(
                 self.current_point, SearchPhase.PREPROCESS_I2, config
             )
 
-            best_i2 = self.current_obj
-            if best_i2 is not None and best_i2 <= tol:
+            best_i2 = init_i2 if init_i2 is not None else float("inf")
+            if best_i2 <= tol:
                 logger.info(
                     "Initial point is already I2-feasible (I2 = %.6g). "
                     "Skipping Phase 2 BD loop.",
