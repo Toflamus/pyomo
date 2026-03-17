@@ -237,8 +237,14 @@ class GDP_LDBD_Solver(_GDPoptDiscreteAlgorithm):
             # Step 3: subproblem evaluation & neighborhood search
             self.neighbor_search(self.current_point, config)
 
-            # Optional: add no-good cut to exclude infeasible anchor points only
-            if config.add_no_good_cuts:
+            # Add no-good cut to exclude infeasible anchor points.
+            # This is done when add_no_good_cuts is True, OR when
+            # ngcut_only_for_infeasible is True (to ensure infeasible points
+            # are excluded since no Benders cut is generated for them).
+            add_ngcut = config.add_no_good_cuts or getattr(
+                config, "ngcut_only_for_infeasible", False
+            )
+            if add_ngcut:
                 point_info = self.data_manager.get_info(self.current_point)
                 if point_info is not None and not point_info.get("feasible", False):
                     self._add_no_good_cut(self.current_point, config)
@@ -674,8 +680,13 @@ class GDP_LDBD_Solver(_GDPoptDiscreteAlgorithm):
         sep.cuts = ConstraintList()
 
         # Build separation constraints based on objective sense
+        # Only include feasible points (exclude infeasible points with Big-M penalties)
+        n_constraints = 0
         for pt, info in point_info.items():
             pt = tuple(pt)
+            # Skip infeasible points - they have Big-M penalties that would distort the separation LP
+            if not info.get("feasible", False):
+                continue
             rhs = float(info.get("objective"))
             lhs_expr = sum(sep.p[i] * pt[i] for i in range(master_dim)) + sep.alpha
             if self.objective_sense is minimize:
@@ -684,6 +695,11 @@ class GDP_LDBD_Solver(_GDPoptDiscreteAlgorithm):
             else:
                 # Overestimator: p^T e + alpha >= f*(e)
                 sep.cuts.add(lhs_expr >= rhs)
+            n_constraints += 1
+
+        # If no feasible points, cannot solve separation LP
+        if n_constraints == 0:
+            return None, None
 
         # Separation objective: maximize for minimization, minimize for maximization
         sep_obj_expr = (
@@ -751,7 +767,17 @@ class GDP_LDBD_Solver(_GDPoptDiscreteAlgorithm):
         for anchor in anchors:
             anchor = tuple(anchor)
 
-            # Generate cuts for all the anchors, including infeasible points.
+            # If ngcut_only_for_infeasible is enabled, skip Benders cut generation
+            # for infeasible anchors (they are handled by no-good cuts instead)
+            if getattr(config, "ngcut_only_for_infeasible", False):
+                anchor_info = self.data_manager.get_info(anchor)
+                if anchor_info is None or not anchor_info.get("feasible", False):
+                    config.logger.debug(
+                        "Skipping Benders cut for infeasible anchor %s (ngcut_only mode)",
+                        anchor,
+                    )
+                    continue
+
             p_vals, alpha_val = self._solve_separation_lp(anchor, config)
             if p_vals is None:
                 continue

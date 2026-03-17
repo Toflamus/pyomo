@@ -639,3 +639,17 @@ def _add_ldbd_configs(CONFIG):
             the master as a MILP (no quadratic constraints).""",
         ),
     )
+    CONFIG.declare(
+        "ngcut_only_for_infeasible",
+        ConfigValue(
+            default=False,
+            domain=bool,
+            description="""
+            When True (and add_no_good_cuts is also True), LD-BD will use
+            no-good cuts to exclude infeasible anchor points instead of
+            generating Benders cuts with a Big-M penalty. No Benders cut
+            will be generated for infeasible anchors. This avoids numerical
+            issues from large penalty values and relies purely on no-good
+            cuts to exclude infeasible regions.""",
+        ),
+    )
