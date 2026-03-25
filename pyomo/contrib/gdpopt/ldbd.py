@@ -177,6 +177,10 @@ class GDP_LDBD_Solver(_GDPoptDiscreteAlgorithm):
 
         add_disjunction_list(self.working_model_util_block)
         self._ensure_dae_compatibility(self.working_model, logger)
+        from pyomo.contrib.gdpopt.discrete_algorithm_base_class import (
+            _fast_linearize_logical_constraints,
+        )
+        _fast_linearize_logical_constraints(self.working_model)
         TransformationFactory("core.logical_to_linear").apply_to(self.working_model)
         # Now that logical_to_disjunctive has been called.
         add_transformed_boolean_variable_list(self.working_model_util_block)

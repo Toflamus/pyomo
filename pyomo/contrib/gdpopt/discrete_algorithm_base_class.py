@@ -27,7 +27,19 @@ from pyomo.core import (
 from pyomo.core.base import ComponentUID
 from pyomo.core.expr.visitor import polynomial_degree
 from pyomo.opt import TerminationCondition as tc
-from pyomo.core.expr.logical_expr import ExactlyExpression
+from pyomo.core.expr.logical_expr import (
+    ExactlyExpression,
+    ImplicationExpression,
+    EquivalenceExpression,
+    NotExpression,
+    AndExpression,
+    AtMostExpression,
+    AtLeastExpression,
+)
+from pyomo.core.base.boolean_var import BooleanVar
+from pyomo.core.base.var import VarList
+from pyomo.core import Binary as pyo_Binary
+from pyomo.common.modeling import unique_component_name
 from pyomo.contrib.gdpopt.create_oa_subproblems import (
     add_algebraic_variable_list,
     add_boolean_variable_lists,
@@ -36,6 +48,326 @@ from pyomo.contrib.gdpopt.create_oa_subproblems import (
 )
 
 from pyomo.contrib.gdpopt.discrete_search_enums import DirectionNorm, SearchPhase
+
+
+def _fast_linearize_logical_constraints(model):
+    """Pre-process LogicalConstraints by converting common patterns directly
+    to linear constraints, avoiding the expensive sympy CNF path in
+    ``core.logical_to_linear``.
+
+    Recognized patterns (where A, B, ... are BooleanVarData literals):
+      - A.implies(B)                 -> A_bin <= B_bin
+      - A.implies(NOT B)             -> A_bin + B_bin <= 1
+      - NOT A                        -> A_bin == 0
+      - A.equivalent_to(B)           -> A_bin == B_bin
+      - land(A...).implies(B)        -> sum(A_bin) - (n-1) <= B_bin
+      - land(A...).implies(NOT B)    -> sum(A_bin) + B_bin <= n
+      - A.implies(land(B...))        -> A_bin <= B_i for each B_i
+      - exactly(1, [B1..Bn])         -> sum(B_i_bin) == 1
+      - atmost(1, [B1..Bn])          -> sum(B_i_bin) <= 1
+
+    Unrecognized patterns are left as-is for ``logical_to_linear`` to handle.
+    Returns the number of constraints fast-linearized.
+    """
+    from pyomo.core.base.logical_constraint import LogicalConstraint
+    from pyomo.core.expr.visitor import identify_variables
+    from pyomo.core import Binary, ConstraintList
+
+    def _ensure_binary(boolvar, binvar_lists):
+        """Ensure a BooleanVar has an associated binary variable."""
+        if boolvar.get_associated_binary() is not None:
+            return boolvar.get_associated_binary()
+        parent = boolvar.parent_component()
+        vl = binvar_lists.get(id(parent))
+        if vl is None:
+            parent_block = boolvar.parent_block()
+            vl_name = unique_component_name(parent_block, parent.local_name + '_asbinary')
+            vl = VarList(domain=Binary)
+            setattr(parent_block, vl_name, vl)
+            binvar_lists[id(parent)] = vl
+        new_bin = vl.add()
+        boolvar.associate_binary_var(new_bin)
+        if boolvar.value is not None:
+            new_bin.value = int(boolvar.value)
+        if boolvar.fixed:
+            new_bin.fix()
+        return new_bin
+
+    def _get_bin(bv, binvar_lists):
+        if not (hasattr(bv, 'ctype') and bv.ctype is BooleanVar):
+            return None
+        return _ensure_binary(bv, binvar_lists)
+
+    def _is_lit(e):
+        return hasattr(e, 'ctype') and e.ctype is BooleanVar
+
+    def _is_not_lit(e):
+        return isinstance(e, NotExpression) and _is_lit(e.args[0])
+
+    def _is_and_of_lits(e):
+        return isinstance(e, AndExpression) and all(_is_lit(a) for a in e.args)
+
+    def _is_or_of_lits(e):
+        from pyomo.core.expr.logical_expr import OrExpression
+        return isinstance(e, OrExpression) and all(_is_lit(a) for a in e.args)
+
+    def _is_or_of_simple(e):
+        """OR where each arg is a literal or NOT(literal)."""
+        from pyomo.core.expr.logical_expr import OrExpression
+        if not isinstance(e, OrExpression):
+            return False
+        return all(_is_lit(a) or _is_not_lit(a) for a in e.args)
+
+    def _is_exactly_of_lits(e):
+        if not isinstance(e, ExactlyExpression):
+            return False
+        return all(_is_lit(a) for a in e.args[1:])
+
+    def _is_atmost_of_lits(e):
+        if not isinstance(e, AtMostExpression):
+            return False
+        return all(_is_lit(a) for a in e.args[1:])
+
+    # Collect all logical constraints
+    lc_list = []
+    for comp in model.component_objects(LogicalConstraint, active=True):
+        for idx in comp:
+            lc_list.append(comp[idx])
+
+    if not lc_list:
+        return 0
+
+    # Create a ConstraintList for fast-linearized constraints
+    cl_name = unique_component_name(model, '_gdpopt_fast_linear')
+    cl = ConstraintList()
+    setattr(model, cl_name, cl)
+
+    binvar_lists = {}  # cache for VarLists
+    count = 0
+
+    for lc in lc_list:
+        expr = lc.body
+        linears = None
+
+        # First ensure all BooleanVars in this constraint have binary vars
+        for bv in identify_variables(expr):
+            if hasattr(bv, 'ctype') and bv.ctype is BooleanVar:
+                _ensure_binary(bv, binvar_lists)
+
+        if isinstance(expr, ImplicationExpression):
+            lhs, rhs = expr.args
+
+            if _is_lit(lhs) and _is_lit(rhs):
+                a, b = _get_bin(lhs, binvar_lists), _get_bin(rhs, binvar_lists)
+                linears = [a <= b]
+
+            elif _is_lit(lhs) and _is_not_lit(rhs):
+                a = _get_bin(lhs, binvar_lists)
+                b = _get_bin(rhs.args[0], binvar_lists)
+                linears = [a + b <= 1]
+
+            elif _is_and_of_lits(lhs) and _is_lit(rhs):
+                bins_l = [_get_bin(a, binvar_lists) for a in lhs.args]
+                b = _get_bin(rhs, binvar_lists)
+                n = len(bins_l)
+                linears = [sum(bins_l) - (n - 1) <= b]
+
+            elif _is_and_of_lits(lhs) and _is_not_lit(rhs):
+                bins_l = [_get_bin(a, binvar_lists) for a in lhs.args]
+                b = _get_bin(rhs.args[0], binvar_lists)
+                n = len(bins_l)
+                linears = [sum(bins_l) + b <= n]
+
+            elif _is_lit(lhs) and _is_and_of_lits(rhs):
+                a = _get_bin(lhs, binvar_lists)
+                linears = [a <= _get_bin(b, binvar_lists) for b in rhs.args]
+
+            # NOT(A).implies(NOT(B)) -> B_bin <= A_bin (contrapositive)
+            elif _is_not_lit(lhs) and _is_not_lit(rhs):
+                a = _get_bin(lhs.args[0], binvar_lists)
+                b = _get_bin(rhs.args[0], binvar_lists)
+                linears = [b <= a]
+
+            # NOT(A).implies(B) -> (1 - A_bin) implies B -> 1 - A <= B
+            elif _is_not_lit(lhs) and _is_lit(rhs):
+                a = _get_bin(lhs.args[0], binvar_lists)
+                b = _get_bin(rhs, binvar_lists)
+                linears = [1 - a <= b]
+
+            # A.implies(or(B...)) -> A_bin <= sum(B_i_bin)
+            elif _is_lit(lhs) and _is_or_of_lits(rhs):
+                a = _get_bin(lhs, binvar_lists)
+                bins_r = [_get_bin(b, binvar_lists) for b in rhs.args]
+                linears = [a <= sum(bins_r)]
+
+            # A.implies(exactly(1, [B...])) -> sum(B_i) >= A and sum(B_i) <= 1+(n-1)(1-A)
+            elif _is_lit(lhs) and _is_exactly_of_lits(rhs):
+                a = _get_bin(lhs, binvar_lists)
+                n_val = int(rhs.args[0])
+                bins_r = [_get_bin(b, binvar_lists) for b in rhs.args[1:]]
+                n_items = len(bins_r)
+                linears = [
+                    sum(bins_r) >= n_val * a,
+                    sum(bins_r) <= n_val + (n_items - n_val) * (1 - a),
+                ]
+
+            # land(A...).implies(or(B...)) -> sum(A_i) - (n-1) <= sum(B_j)
+            elif _is_and_of_lits(lhs) and _is_or_of_lits(rhs):
+                bins_l = [_get_bin(a, binvar_lists) for a in lhs.args]
+                bins_r = [_get_bin(b, binvar_lists) for b in rhs.args]
+                n = len(bins_l)
+                linears = [sum(bins_l) - (n - 1) <= sum(bins_r)]
+
+            # land(A...).implies(exactly(1, [B...])) -> big-M linearization
+            elif _is_and_of_lits(lhs) and _is_exactly_of_lits(rhs):
+                bins_l = [_get_bin(a, binvar_lists) for a in lhs.args]
+                n_val = int(rhs.args[0])
+                bins_r = [_get_bin(b, binvar_lists) for b in rhs.args[1:]]
+                n_lhs = len(bins_l)
+                n_rhs = len(bins_r)
+                # M = n_lhs: if not all lhs true, constraint is relaxed
+                # all_true indicator: sum(bins_l) >= n_lhs iff all true
+                linears = [
+                    sum(bins_r) >= n_val - (n_rhs) * (n_lhs - sum(bins_l)),
+                    sum(bins_r) <= n_val + (n_rhs - n_val) * (n_lhs - sum(bins_l)),
+                ]
+
+            # land(A...).implies(atmost(1, [B...]))
+            elif _is_and_of_lits(lhs) and _is_atmost_of_lits(rhs):
+                bins_l = [_get_bin(a, binvar_lists) for a in lhs.args]
+                n_val = int(rhs.args[0])
+                bins_r = [_get_bin(b, binvar_lists) for b in rhs.args[1:]]
+                n_lhs = len(bins_l)
+                n_rhs = len(bins_r)
+                linears = [
+                    sum(bins_r) <= n_val + (n_rhs - n_val) * (n_lhs - sum(bins_l)),
+                ]
+
+            # A.implies(or(and(B1,C1), ...)) — OR of AND-of-literals
+            # Requires auxiliary binary vars: z_j = B_j ∧ C_j, then A ≤ sum(z_j)
+            elif (_is_lit(lhs) or _is_and_of_lits(lhs)):
+                from pyomo.core.expr.logical_expr import OrExpression as _OrExpr
+                if isinstance(rhs, _OrExpr) and all(
+                    _is_and_of_lits(a) or _is_lit(a) for a in rhs.args
+                ):
+                    # Create auxiliary VarList if needed
+                    if not hasattr(model, '_gdpopt_fast_aux_vars'):
+                        model._gdpopt_fast_aux_vars = VarList(domain=pyo_Binary)
+                    aux_vl = model._gdpopt_fast_aux_vars
+
+                    z_vars = []
+                    linears = []
+                    for ra in rhs.args:
+                        if _is_lit(ra):
+                            z_vars.append(_get_bin(ra, binvar_lists))
+                        elif _is_and_of_lits(ra):
+                            ra_bins = [_get_bin(a, binvar_lists) for a in ra.args]
+                            z = aux_vl.add()
+                            for rb in ra_bins:
+                                linears.append(z <= rb)
+                            linears.append(z >= sum(ra_bins) - (len(ra_bins) - 1))
+                            z_vars.append(z)
+
+                    # lhs implies at least one z is true
+                    if _is_lit(lhs):
+                        linears.append(_get_bin(lhs, binvar_lists) <= sum(z_vars))
+                    elif _is_and_of_lits(lhs):
+                        lhs_bins = [_get_bin(a, binvar_lists) for a in lhs.args]
+                        linears.append(
+                            sum(lhs_bins) - (len(lhs_bins) - 1) <= sum(z_vars)
+                        )
+
+            # or_of_simple(lhs).implies(lit or not_lit rhs)
+            # lor(±A1,...,±An).implies(B) — each clause of lhs implies B
+            elif _is_or_of_simple(lhs) and (_is_lit(rhs) or _is_not_lit(rhs)):
+                b = _get_bin(rhs.args[0], binvar_lists) if _is_not_lit(rhs) \
+                    else _get_bin(rhs, binvar_lists)
+                b_neg = _is_not_lit(rhs)
+                linears = []
+                for arg in lhs.args:
+                    if _is_lit(arg):
+                        a = _get_bin(arg, binvar_lists)
+                        if b_neg:
+                            linears.append(a + b <= 1)  # a implies NOT b
+                        else:
+                            linears.append(a <= b)       # a implies b
+                    elif _is_not_lit(arg):
+                        a = _get_bin(arg.args[0], binvar_lists)
+                        if b_neg:
+                            linears.append(b <= a)       # NOT a implies NOT b = b implies a
+                        else:
+                            linears.append(1 - a <= b)   # NOT a implies b
+
+            # or_of_simple.implies(or_of_simple)
+            # Each term in lhs implies rhs disjunction
+            elif _is_or_of_simple(lhs) and _is_or_of_simple(rhs):
+                linears = []
+                # For each lhs literal: lit_lhs => or(rhs)
+                # lit_lhs_bin <= sum(rhs_pos_bins) + sum(1 - rhs_neg_bins)
+                rhs_sum_parts = []
+                for ra in rhs.args:
+                    if _is_lit(ra):
+                        rhs_sum_parts.append(_get_bin(ra, binvar_lists))
+                    elif _is_not_lit(ra):
+                        rhs_sum_parts.append(1 - _get_bin(ra.args[0], binvar_lists))
+                rhs_sum = sum(rhs_sum_parts)
+                for la in lhs.args:
+                    if _is_lit(la):
+                        linears.append(_get_bin(la, binvar_lists) <= rhs_sum)
+                    elif _is_not_lit(la):
+                        linears.append(1 - _get_bin(la.args[0], binvar_lists) <= rhs_sum)
+
+        elif isinstance(expr, EquivalenceExpression):
+            lhs, rhs = expr.args
+            if _is_lit(lhs) and _is_lit(rhs):
+                a, b = _get_bin(lhs, binvar_lists), _get_bin(rhs, binvar_lists)
+                linears = [a <= b, b <= a]
+
+            # NOT(A).equivalent_to(B) -> A_bin + B_bin == 1
+            elif _is_not_lit(lhs) and _is_lit(rhs):
+                a = _get_bin(lhs.args[0], binvar_lists)
+                b = _get_bin(rhs, binvar_lists)
+                linears = [a + b == 1]
+
+            elif _is_lit(lhs) and _is_not_lit(rhs):
+                a = _get_bin(lhs, binvar_lists)
+                b = _get_bin(rhs.args[0], binvar_lists)
+                linears = [a + b == 1]
+
+        elif isinstance(expr, NotExpression):
+            child = expr.args[0]
+            if _is_lit(child):
+                b = _get_bin(child, binvar_lists)
+                linears = [b == 0]
+
+        elif isinstance(expr, ExactlyExpression):
+            n_val = int(expr.args[0])
+            bvs = expr.args[1:]
+            if all(_is_lit(bv) for bv in bvs):
+                bins = [_get_bin(bv, binvar_lists) for bv in bvs]
+                linears = [sum(bins) == n_val]
+
+        elif isinstance(expr, AtMostExpression):
+            n_val = int(expr.args[0])
+            bvs = expr.args[1:]
+            if all(_is_lit(bv) for bv in bvs):
+                bins = [_get_bin(bv, binvar_lists) for bv in bvs]
+                linears = [sum(bins) <= n_val]
+
+        elif isinstance(expr, AtLeastExpression):
+            n_val = int(expr.args[0])
+            bvs = expr.args[1:]
+            if all(_is_lit(bv) for bv in bvs):
+                bins = [_get_bin(bv, binvar_lists) for bv in bvs]
+                linears = [sum(bins) >= n_val]
+
+        if linears is not None:
+            for lin in linears:
+                cl.add(expr=lin)
+            lc.deactivate()
+            count += 1
+
+    return count
 
 
 class DiscreteDataManager:
@@ -677,6 +1009,7 @@ class _GDPoptDiscreteAlgorithm(_GDPoptAlgorithm):
         self._fix_disjunctions_with_external_var(external_var_value)
 
         subproblem = self.working_model.clone()
+        _fast_linearize_logical_constraints(subproblem)
         TransformationFactory('core.logical_to_linear').apply_to(subproblem)
 
         # --- IMPORTANT: rebuild util-block variable lists on the cloned model ---
