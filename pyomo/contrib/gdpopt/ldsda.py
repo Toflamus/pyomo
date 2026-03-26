@@ -118,7 +118,16 @@ class GDP_LDSDA_Solver(_GDPoptDiscreteAlgorithm):
         from pyomo.contrib.gdpopt.discrete_algorithm_base_class import (
             _fast_linearize_logical_constraints,
         )
+        _protected = []
+        if config.logical_constraint_list:
+            for lc in config.logical_constraint_list:
+                wm_lc = self.working_model.find_component(lc)
+                if wm_lc is not None and wm_lc.active:
+                    wm_lc.deactivate()
+                    _protected.append(wm_lc)
         _fast_linearize_logical_constraints(self.working_model)
+        for lc in _protected:
+            lc.activate()
         TransformationFactory('core.logical_to_linear').apply_to(self.working_model)
         # Now that logical_to_disjunctive has been called.
         add_transformed_boolean_variable_list(self.working_model_util_block)

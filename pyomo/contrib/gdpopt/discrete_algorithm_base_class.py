@@ -321,7 +321,7 @@ def _fast_linearize_logical_constraints(model):
             lhs, rhs = expr.args
             if _is_lit(lhs) and _is_lit(rhs):
                 a, b = _get_bin(lhs, binvar_lists), _get_bin(rhs, binvar_lists)
-                linears = [a <= b, b <= a]
+                linears = [a == b]
 
             # NOT(A).equivalent_to(B) -> A_bin + B_bin == 1
             elif _is_not_lit(lhs) and _is_lit(rhs):
