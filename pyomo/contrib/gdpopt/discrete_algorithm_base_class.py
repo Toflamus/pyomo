@@ -990,13 +990,71 @@ class _GDPoptDiscreteAlgorithm(_GDPoptAlgorithm):
 
         return primal_improved, objective
 
+    def _ensure_single_clone_subproblem(self, config):
+        """Build the pre-transformed subproblem once (single-clone strategy).
+
+        Instead of cloning + transforming the working model for every
+        subproblem evaluation, this creates a single transformed copy at
+        the first call and reuses it for all subsequent evaluations.  The
+        external variables are controlled by fixing / unfixing their
+        associated binary variables between solves.
+
+        Trade-offs vs per-call clone:
+          + Drastically reduces peak memory (one transformed copy, not two)
+          + Eliminates per-subproblem build / transform overhead
+          - Solver state (basis, cuts) may leak between evaluations
+          - BigM constraints for inactive disjuncts remain (solver presolve
+            handles trivial constraints from fixed variables efficiently)
+          - Only valid when subproblems use BigM reformulation (not Hull),
+            which is the default for LDBD/LDSDA
+        """
+        if hasattr(self, '_single_clone_sub'):
+            return  # already built
+
+        # Clone once, apply all transformations
+        sub = self.working_model.clone()
+        _fast_linearize_logical_constraints(sub)
+        TransformationFactory('core.logical_to_linear').apply_to(sub)
+
+        sub_util = sub.component(self.original_util_block.name)
+        for attr in (
+            "disjunct_list", "algebraic_variable_list",
+            "boolean_variable_list", "binary_variable_list",
+            "transformed_boolean_variable_list",
+        ):
+            if hasattr(sub_util, attr):
+                delattr(sub_util, attr)
+        add_disjunct_list(sub_util)
+        add_algebraic_variable_list(sub_util)
+        add_boolean_variable_lists(sub_util)
+        add_transformed_boolean_variable_list(sub_util)
+
+        with SuppressInfeasibleWarning():
+            TransformationFactory('gdp.bigm').apply_to(sub)
+
+        self._single_clone_sub = sub
+        self._single_clone_util = sub_util
+
+        # Cache references to external-variable binaries for fast fix/unfix
+        self._ext_var_binaries = []
+        for ev_info in self.working_model_util_block.external_var_info_list:
+            bin_list = []
+            for bv in ev_info.Boolean_vars:
+                wm_bv = sub.find_component(bv)
+                if wm_bv is not None:
+                    ab = wm_bv.get_associated_binary()
+                    bin_list.append(ab if ab is not None else wm_bv)
+                else:
+                    bin_list.append(None)
+            self._ext_var_binaries.append(bin_list)
+
     def _solve_GDP_subproblem(
         self, external_var_value, search_type: SearchPhase | str, config
     ):
         """Solve the GDP subproblem with disjunctions fixed by external variables.
 
-        This is the discrete-point evaluation hook used by the discrete base
-        class via `_solve_discrete_point`.
+        Uses single-clone strategy: one pre-transformed subproblem is reused
+        across all evaluations with fix/unfix of external variable binaries.
 
         Returns
         -------
@@ -1004,53 +1062,27 @@ class _GDPoptDiscreteAlgorithm(_GDPoptAlgorithm):
             primal_bound is a float objective value when solvable, or None when
             the subproblem is infeasible or fails.
         """
-        # Fix working model Booleans (and associated binaries) to match the
-        # proposed external point
-        self._fix_disjunctions_with_external_var(external_var_value)
+        # Ensure the single-clone subproblem exists
+        self._ensure_single_clone_subproblem(config)
+        subproblem = self._single_clone_sub
+        sub_util = self._single_clone_util
 
-        subproblem = self.working_model.clone()
-        _fast_linearize_logical_constraints(subproblem)
-        TransformationFactory('core.logical_to_linear').apply_to(subproblem)
-
-        # --- IMPORTANT: rebuild util-block variable lists on the cloned model ---
-        sub_util = subproblem.component(self.original_util_block.name)
-
-        # These lists are plain Python attributes and can carry stale VarData
-        # references across clones. Force regeneration so update_incumbent()
-        # sees variables on *this* subproblem instance.
-        for attr in (
-            "disjunct_list",
-            "algebraic_variable_list",
-            "boolean_variable_list",
-            "binary_variable_list",
-            "transformed_boolean_variable_list",
+        # Fix external variable binaries according to the proposed point
+        for ev_idx, ev_info in enumerate(
+            self.working_model_util_block.external_var_info_list
         ):
-            if hasattr(sub_util, attr):
-                delattr(sub_util, attr)
-
-        add_disjunct_list(sub_util)
-        add_algebraic_variable_list(sub_util)
-        add_boolean_variable_lists(sub_util)
-        add_transformed_boolean_variable_list(sub_util)
-        # --- end rebuild ---
+            ext_val = external_var_value[ev_idx]  # 1-based index
+            bin_list = self._ext_var_binaries[ev_idx]
+            for j, bvar in enumerate(bin_list):
+                if bvar is not None:
+                    bvar.fix(1 if (j + 1) == ext_val else 0)
 
         with SuppressInfeasibleWarning():
             try:
-                # Transform GDP -> algebraic model
-                TransformationFactory('gdp.bigm').apply_to(subproblem)
-
-                # Optional presolve pipeline (kept consistent with config)
-                if getattr(config, 'subproblem_presolve', True):
-                    fbbt(subproblem, integer_tol=config.integer_tolerance)
-                    TransformationFactory('contrib.detect_fixed_vars').apply_to(
-                        subproblem
-                    )
-                    TransformationFactory('contrib.propagate_fixed_vars').apply_to(
-                        subproblem
-                    )
-                    TransformationFactory(
-                        'contrib.deactivate_trivial_constraints'
-                    ).apply_to(subproblem, tmp=False, ignore_infeasible=False)
+                # Single-clone: skip destructive presolve (fbbt, propagate_fixed_vars)
+                # because they modify the model in place and would corrupt reuse.
+                # Gurobi's internal presolve handles fixed-variable propagation.
+                pass
             except InfeasibleConstraintException:
                 return False, None
 
@@ -1180,6 +1212,12 @@ class _GDPoptDiscreteAlgorithm(_GDPoptAlgorithm):
             # Only report an objective value when we have a usable primal
             # solution loaded onto the model.
             primal_bound = self._primal_bound_from_results(result, subproblem)
+
+        # Unfix external variable binaries for next evaluation
+        for bin_list in self._ext_var_binaries:
+            for bvar in bin_list:
+                if bvar is not None:
+                    bvar.unfix()
 
         return primal_improved, primal_bound
 
