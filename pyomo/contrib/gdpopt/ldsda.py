@@ -118,18 +118,15 @@ class GDP_LDSDA_Solver(_GDPoptDiscreteAlgorithm):
         from pyomo.contrib.gdpopt.discrete_algorithm_base_class import (
             _fast_linearize_logical_constraints,
         )
-        _protected = []
-        if config.logical_constraint_list:
-            for lc in config.logical_constraint_list:
-                wm_lc = self.working_model.find_component(lc)
-                if wm_lc is not None and wm_lc.active:
-                    wm_lc.deactivate()
-                    _protected.append(wm_lc)
+        # Linearize ALL LogicalConstraints including Z (external variable)
+        # constraints. We do NOT call logical_to_linear because it traverses
+        # all BooleanVars (88K+) causing memory issues on large models.
+        # fast_linearize handles exactly(1,...) natively and creates
+        # associated binary vars for all BooleanVars it encounters.
         _fast_linearize_logical_constraints(self.working_model)
-        for lc in _protected:
-            lc.activate()
-        TransformationFactory('core.logical_to_linear').apply_to(self.working_model)
-        # Now that logical_to_disjunctive has been called.
+        # _get_external_information needs the Z constraints' body (ExactlyExpression)
+        # to extract external variable info. Even though they are deactivated by
+        # fast_linearize, the body is still accessible.
         add_transformed_boolean_variable_list(self.working_model_util_block)
         self._get_external_information(self.working_model_util_block, config)
         self.directions = self._get_directions(

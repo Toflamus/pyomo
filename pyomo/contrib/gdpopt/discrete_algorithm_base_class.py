@@ -1011,10 +1011,10 @@ class _GDPoptDiscreteAlgorithm(_GDPoptAlgorithm):
         if hasattr(self, '_single_clone_sub'):
             return  # already built
 
-        # Clone once, apply all transformations
+        # Clone once from the working model (which already has fast_linearize
+        # + logical_to_linear applied from the _solve_gdp init in ldbd/ldsda).
+        # Only BigM remains to be applied.
         sub = self.working_model.clone()
-        _fast_linearize_logical_constraints(sub)
-        TransformationFactory('core.logical_to_linear').apply_to(sub)
 
         sub_util = sub.component(self.original_util_block.name)
         for attr in (
