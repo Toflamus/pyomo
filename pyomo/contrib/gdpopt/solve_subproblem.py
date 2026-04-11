@@ -53,6 +53,10 @@ def configure_and_call_solver(model, solver, args, problem_type, timing, time_li
                 results.solver.message = str(err)
             else:
                 raise
+    # Release Gurobi C++ objects to prevent memory accumulation
+    del opt
+    import gc
+    gc.collect()
     return results
 
 

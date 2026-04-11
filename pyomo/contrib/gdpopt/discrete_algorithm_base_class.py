@@ -1011,10 +1011,10 @@ class _GDPoptDiscreteAlgorithm(_GDPoptAlgorithm):
         if hasattr(self, '_single_clone_sub'):
             return  # already built
 
-        # Clone once, apply all transformations
+        # Clone once from the working model (which already has fast_linearize
+        # + logical_to_linear applied from the _solve_gdp init in ldbd/ldsda).
+        # Only BigM remains to be applied.
         sub = self.working_model.clone()
-        _fast_linearize_logical_constraints(sub)
-        TransformationFactory('core.logical_to_linear').apply_to(sub)
 
         sub_util = sub.component(self.original_util_block.name)
         for attr in (
@@ -1034,6 +1034,15 @@ class _GDPoptDiscreteAlgorithm(_GDPoptAlgorithm):
 
         self._single_clone_sub = sub
         self._single_clone_util = sub_util
+
+        # Create a persistent solver if requested, to avoid memory leaks
+        # from repeated SolverFactory calls in configure_and_call_solver.
+        if 'persistent' in str(config.subproblem_solver):
+            from pyomo.opt import SolverFactory
+            self._persistent_opt = SolverFactory(config.subproblem_solver)
+            self._persistent_opt.set_instance(sub)
+        else:
+            self._persistent_opt = None
 
         # Cache references to external-variable binaries for fast fix/unfix
         self._ext_var_binaries = []
@@ -1068,6 +1077,7 @@ class _GDPoptDiscreteAlgorithm(_GDPoptAlgorithm):
         sub_util = self._single_clone_util
 
         # Fix external variable binaries according to the proposed point
+        _popt = self._persistent_opt
         for ev_idx, ev_info in enumerate(
             self.working_model_util_block.external_var_info_list
         ):
@@ -1076,6 +1086,8 @@ class _GDPoptDiscreteAlgorithm(_GDPoptAlgorithm):
             for j, bvar in enumerate(bin_list):
                 if bvar is not None:
                     bvar.fix(1 if (j + 1) == ext_val else 0)
+                    if _popt is not None:
+                        _popt.update_var(bvar)
 
         with SuppressInfeasibleWarning():
             try:
@@ -1192,14 +1204,29 @@ class _GDPoptDiscreteAlgorithm(_GDPoptAlgorithm):
 
             else:
                 subproblem_args.setdefault("load_solutions", True)
-                sub_results = configure_and_call_solver(
-                    subproblem,
-                    config.subproblem_solver,
-                    subproblem_args,
-                    'Subproblem',
-                    self.timing,
-                    config.time_limit,
-                )
+                if self._persistent_opt is not None:
+                    opt = self._persistent_opt
+                    solver_args = {k: v for k, v in subproblem_args.items()
+                                   if k != 'load_solutions'}
+                    with SuppressInfeasibleWarning():
+                        try:
+                            sub_results = opt.solve(load_solutions=True, **solver_args)
+                        except ValueError as err:
+                            if 'bad status' in str(err):
+                                from pyomo.opt import SolverResults as _SR
+                                sub_results = _SR()
+                                sub_results.solver.termination_condition = tc.error
+                            else:
+                                raise
+                else:
+                    sub_results = configure_and_call_solver(
+                        subproblem,
+                        config.subproblem_solver,
+                        subproblem_args,
+                        'Subproblem',
+                        self.timing,
+                        config.time_limit,
+                    )
 
             config.call_after_subproblem_solve(self, subproblem, sub_util)
             # Use the results from the solver we actually ran
@@ -1218,6 +1245,8 @@ class _GDPoptDiscreteAlgorithm(_GDPoptAlgorithm):
             for bvar in bin_list:
                 if bvar is not None:
                     bvar.unfix()
+                    if _popt is not None:
+                        _popt.update_var(bvar)
 
         return primal_improved, primal_bound
 
@@ -1397,11 +1426,9 @@ class _GDPoptDiscreteAlgorithm(_GDPoptAlgorithm):
             tc.maxEvaluations,
         }:
 
-            try:
-                # Cache using original-model UIDs, reading values from the solved clone
-                self._cache_point_solution(external_var_value, subproblem)
-            except Exception:
-                pass
+            # Skip _cache_point_solution — ComponentUID.find_component_on()
+            # is O(n_vars * model_size) per call, causing ~11s overhead per
+            # subproblem on large models (270K vars × 1.4M constraints).
 
             primal_bound = self._primal_bound_from_results(
                 subproblem_result, subproblem
